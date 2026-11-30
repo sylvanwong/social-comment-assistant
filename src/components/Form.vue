@@ -5,6 +5,7 @@ import { computed, ref, nextTick, onMounted, onUnmounted, watch } from "vue";
 import request, { FEISHU_API_BASE_URL } from '@/utils/request'
 import TaskFeedback from './TaskFeedback.vue';
 import { useTaskFeedback } from '../composables/useTaskFeedback.mjs';
+import { matchWrittenAppendRows, readTableRecords } from '../utils/appendWriteRecovery.mjs';
 
 let note_timer = null;
 let disposed = false;
@@ -166,8 +167,9 @@ const pages_options = ref([
 // ]);
 
 const loading = ref(false);
-const busy = computed(() => !fieldSelectionReady.value || loading.value || apiKeySaving.value);
-const { toastVisible, toastText, toastType, toastLoading, taskNotice, noticeRequiresReopen, begin, progress, finish, fail } = useTaskFeedback();
+const pendingCommentWrite = ref(null);
+const busy = computed(() => !fieldSelectionReady.value || loading.value || apiKeySaving.value || !!pendingCommentWrite.value);
+const { toastVisible, toastText, toastType, toastLoading, taskNotice, noticeRequiresReopen, begin, progress, finish, fail, hide, clearNotice } = useTaskFeedback();
 const tableOptionsError = ref('');
 let writtenCommentCount = 0;
 let taskFailureMessage = '';
@@ -252,7 +254,7 @@ const loadSelectedFieldKeys = async () => {
 };
 
 const saveApiKey = async () => {
-  if (disposed || !fieldSelectionReady.value || loading.value || apiKeySaving.value) return;
+  if (disposed || busy.value) return;
   apiKeySaving.value = true;
   const normalizedKey = String(api_key.value || "").trim();
   try {
@@ -272,6 +274,7 @@ const resetParams = () => {
   cancelling.value = false;
   page = 1;
   total = 0;
+  pendingCommentWrite.value = null;
 };
 
 const finishCommentWrite = (taskStatus, hasComments = writtenCommentCount > 0) => {
@@ -287,7 +290,6 @@ const finishCommentWrite = (taskStatus, hasComments = writtenCommentCount > 0) =
   }
 };
 
-// 写入数据: 新建表格
 const createAndWriteData = async (list, type, task_id, targetTableId = "", taskStatus = 1, activeFieldConfigs = getActiveFieldConfigs()) => {
   if (disposed) return;
   if (!Array.isArray(list)) {
@@ -295,170 +297,112 @@ const createAndWriteData = async (list, type, task_id, targetTableId = "", taskS
     fail('获取数据异常，请稍后重试');
     return;
   }
-  if (list.length === 0) {
+  if (!list.length) {
     finishCommentWrite(taskStatus);
     return;
   }
   progress(`正在写入 ${list.length} 条评论，已写入 ${writtenCommentCount} 条评论`, { stopping: taskStatus == 3 });
   try {
-    const fields = activeFieldConfigs.map(({ name, type, formatter, dateFormat }) => {
-      const field = { name, type };
-      if (formatter) field.formatter = formatter;
-      if (dateFormat) field.dateFormat = dateFormat;
-      return field;
-    });
-    // console.log("🚀 ~ createAndWriteData ~ fields:", fields)
-    // 创建表格，创建表格中的字段
-    if (!type && !targetTableId) { // 第一次请求且为新建表格
-      let tableName = '';
-      // const firstItem = list[0];
-      tableName = '社媒评论加载工具';
-
-      // 创建表格
-      const { tableId, index } = await createSequentialTable(tableName);
+    if (!type && !targetTableId) {
+      const { tableId } = await createSequentialTable('社媒评论加载工具');
       assertActive();
-      const newTable = await bitable.base.getTable(tableId);
+      targetTableId = tableId;
+      const table = await bitable.base.getTable(tableId);
       assertActive();
-      // console.log("🚀 ~ createAndWriteData ~ newTable:", newTable)
       await bitable.ui.switchToTable(tableId);
       assertActive();
-      // 修改表格中第一个字段为"评论ID"，再添加其余字段
-      const fieldMetaList = await newTable.getFieldMetaList();
+      const firstFieldId = (await table.getFieldMetaList())[0]?.id;
       assertActive();
-      const firstFieldId = fieldMetaList[0]?.id;
-      if (firstFieldId) {
-        await newTable.setField(firstFieldId, { ...fields[0] });
+      for (const [index, { name, type, formatter, dateFormat }] of activeFieldConfigs.entries()) {
+        const field = { name, type, ...(formatter ? { formatter } : {}), ...(dateFormat ? { dateFormat } : {}) };
+        if (index === 0 && firstFieldId) await table.setField(firstFieldId, field);
+        else if (index !== 0) await table.addField(field);
         assertActive();
       }
-      for (let i = 1; i < fields.length; i++) {
-        await newTable.addField({ ...fields[i] });
-        assertActive();
-      }
-      // console.log(`表格"${tableName}"创建成功，包含${createdFields.length}个字段`);
     }
-    // 写入数据
-    const activeTable = targetTableId
-      ? await bitable.base.getTableById(targetTableId)
-      : await bitable.base.getActiveTable();
+    const table = targetTableId ? await bitable.base.getTableById(targetTableId) : await bitable.base.getActiveTable();
     assertActive();
-
-    // 使用现有表格：评论ID必需，其余字段仅在元信息确认存在时写入。
-    if (targetTableId) {
-      const fieldNames = new Set((await activeTable.getFieldMetaList()).map(field => field.name));
+    const metaByName = new Map((await table.getFieldMetaList()).map(field => [field.name, field]));
+    assertActive();
+    const fields = [];
+    for (const config of activeFieldConfigs) {
+      const name = [config.name, ...(config.legacyNames || [])].find(name => metaByName.has(name));
+      if (!name && targetTableId) continue;
+      const sourceField = await table.getField(name || config.name);
       assertActive();
-      const existingFieldMap = new Map();
-      for (const config of activeFieldConfigs) {
-        const name = [config.name, ...(config.legacyNames || [])].find(name => fieldNames.has(name));
-        if (!name) continue;
-        const field = await activeTable.getField(name);
-        assertActive();
-        if (field) existingFieldMap.set(config.name, field);
-      }
-
-      if (!existingFieldMap.has(EXISTING_TABLE_REQUIRED_FIELD)) {
-        // showErrorMsg(`所选表格缺少必需字段：${EXISTING_TABLE_REQUIRED_FIELD}`);
-        fail(`主字段"评论ID"不存在于现有表格中，无法写入数据。请确保表格中包含该字段。`);
-        resetParams();
-        return;
-      }
-
-      const availableMappings = activeFieldConfigs.filter(config => existingFieldMap.has(config.name));
-      if (availableMappings.length === 0) {
-        fail("所选表格没有可写入字段");
-        resetParams();
-        return;
-      }
-
-      // 为 Number 类型字段设置整型格式
-      // const NUMBER_FIELDS = ["点赞数", "回复数"];
-      // for (const name of NUMBER_FIELDS) {
-      //   if (existingFieldMap.has(name)) {
-      //     try {
-      //       await existingFieldMap.get(name).setFormatter(NumberFormatter.INTEGER);
-      //     } catch (e) {
-      //       console.warn(`设置字段格式失败：${name}`, e);
-      //     }
-      //   }
-      // }
-
-      const records = [];
-      for (const item of list) {
-        const record = [];
-        for (const config of availableMappings) {
-          const { field, fieldType } = await resolveWritableField(activeTable, existingFieldMap.get(config.name));
-          assertActive();
-          if (!isFieldTypeCompatible(fieldType, config)) {
-            throw new Error(`字段类型不匹配:字段"${config.name}"，仅支持${getAllowedFieldTypes(config).map(type => FIELD_TYPE_NAME[type] || type).join(' / ')}`);
-          }
-          record.push(await field.createCell(getFieldWriteValue(config, item, fieldType)));
-          assertActive();
-        }
-        records.push(record);
-      }
-      await activeTable.addRecords(records);
-      assertActive();
-      writtenCommentCount += records.length;
-
-      if (total > page) {
-        page += 1;
-        return getList(task_id, 'next', targetTableId, taskStatus, activeFieldConfigs);
-      } else {
-        finishCommentWrite(taskStatus);
-      }
-      return;
+      if (!sourceField) continue;
+      fields.push({ config, sourceField, id: sourceField.id || metaByName.get(name)?.id });
     }
-
-    // console.log("🚀 ~ createAndWriteData ~ activeTable:", activeTable, fields)
-    const fieldList = [];
-    for (const config of fields) {
-      const field = await activeTable.getField(config.name);
-      assertActive();
-      if (!field) {
-        console.error(`表格中未找到字段：${config.name}`);
-      }
-      fieldList.push(field);
-    };
-    // console.log("🚀 ~ createAndWriteData ~ fieldList:", fieldList)
-    if (fieldList.length != fields.length) {
-      console.error(`表格中获取的字段错误：` + fieldList.length);
-      return;
+    const identity = fields.find(({ config }) => config.name === EXISTING_TABLE_REQUIRED_FIELD);
+    if (!identity?.id) throw new Error('主字段"评论ID"不存在于现有表格中，无法写入数据。请确保表格中包含该字段。');
+    const fieldIds = fields.map(field => field.id);
+    const asText = value => Array.isArray(value) ? value.map(part => part.text).join('') : String(value ?? '');
+    const keys = list.map(item => asText(getFieldWriteValue(identity.config, item, FieldType.Text)));
+    if (keys.some(key => !key.trim())) throw new Error('评论ID缺失，无法核对写入结果');
+    const checkpoint = pendingCommentWrite.value;
+    const saved = checkpoint?.readPage ? null : checkpoint;
+    if (saved && (JSON.stringify(saved.fieldIds) !== JSON.stringify(fieldIds) || JSON.stringify(saved.keys) !== JSON.stringify(keys))) {
+      throw new Error('本批评论或目标字段已变化，请恢复原字段后继续写入');
     }
-    let records = [];
+    const records = [];
     for (const item of list) {
-      let record = [];
-      for (let i = 0; i < fields.length; i++) {
-        const mapping = activeFieldConfigs[i];
-        const { field, fieldType } = await resolveWritableField(activeTable, fieldList[i]);
+      const record = [];
+      for (const { config, sourceField } of fields) {
+        const { field, fieldType } = await resolveWritableField(table, sourceField);
         assertActive();
-        if (!isFieldTypeCompatible(fieldType, mapping)) {
-          throw new Error(`字段类型不匹配:字段"${mapping.name}"，仅支持${getAllowedFieldTypes(mapping).map(type => FIELD_TYPE_NAME[type] || type).join(' / ')}`);
+        if (!isFieldTypeCompatible(fieldType, config)) {
+          throw new Error(`字段类型不匹配:字段"${config.name}"，仅支持${getAllowedFieldTypes(config).map(type => FIELD_TYPE_NAME[type] || type).join(' / ')}`);
         }
-        record.push(await field.createCell(getFieldWriteValue(mapping, item, fieldType)));
+        record.push(await field.createCell(getFieldWriteValue(config, item, fieldType)));
         assertActive();
       }
       records.push(record);
     }
-    // 写入记录
-    const recordIds = await activeTable.addRecords(records);
-    assertActive();
-    writtenCommentCount += records.length;
-    // console.log(`成功添加 ${recordIds.length} 条数据`, ' - ' + total + ' - ', page + ' - ', total > page);
 
+    const tableId = targetTableId || table.id;
+    if (!saved) pendingCommentWrite.value = { list, task_id, targetTableId: tableId, taskStatus, activeFieldConfigs, fieldIds, keys };
+    const expected = new Set(keys);
+    const conditions = [...expected].map(value => ({ fieldId: identity.id, operator: 'is', value }));
+    const candidates = await readTableRecords(table, assertActive, { conjunction: 'or', conditions });
+    const keyOf = fields => asText(fields[identity.id]);
+    let remaining = records;
+    if (saved?.historicalIds) {
+      const written = matchWrittenAppendRows(keys, candidates, saved.historicalIds, keyOf, saved.confirmedRecordIds);
+      if (written.some(Boolean)) saved.confirmedRecordIds = written.map(id => id ?? null);
+      remaining = records.filter((_, index) => !written[index]);
+    } else {
+      pendingCommentWrite.value.historicalIds = candidates.filter(row => expected.has(keyOf(row.fields))).map(row => row.recordId);
+    }
+    if (remaining.length) {
+      assertActive();
+      const added = await table.addRecords(remaining);
+      assertActive();
+      if (!Array.isArray(added) || added.length !== remaining.length) throw new Error('评论写入未完成');
+    }
+    pendingCommentWrite.value = null;
+    writtenCommentCount += records.length;
     if (total > page) {
       page += 1;
-      return getList(task_id, 'next', targetTableId, taskStatus, activeFieldConfigs);
-    } else {
-      finishCommentWrite(taskStatus);
+      return getList(task_id, 'next', tableId, taskStatus, activeFieldConfigs);
     }
+    finishCommentWrite(taskStatus);
   } catch (error) {
     if (disposed) return;
-    console.error("🚀 ~ createAndWriteData ~ error:", error)
-    resetParams();
+    console.error('写入评论失败:', error);
     const reason = error?.response?.data?.msg || error?.message || String(error || '写入评论失败，请稍后重试');
-    const message = `${reason}；请核对表格结果后再执行，勿重复启动任务`;
-    fail(message, { persist: true, requiresReopen: !!error?.requiresReopen });
+    if (pendingCommentWrite.value) {
+      loading.value = false;
+      cancelling.value = false;
+      const action = pendingCommentWrite.value.readPage ? '重试读取' : '继续写入';
+      const notice = error?.requiresReopen ? `${reason}。请重新进入插件前核对已写入的评论。`
+        : `${reason}。已确认写入 ${writtenCommentCount} 条评论，请点击「${action}」。关闭或刷新会清除本次进度。`;
+      fail(notice, { persist: true, requiresReopen: !!error?.requiresReopen });
+    } else {
+      resetParams();
+      fail(reason, { persist: true, requiresReopen: !!error?.requiresReopen });
+    }
   }
-}
+};
 
 // 新建 顺序表
 const createSequentialTable = async (baseTableName) => {
@@ -662,47 +606,44 @@ const getNoteTask = async (task_id, targetTableId = "", activeFieldConfigs) => {
 const getList = async (task_id, type, targetTableId = "", taskStatus = 1, activeFieldConfigs) => {
   if (disposed) return;
   const validApiKey = getValidApiKey();
-  await request({
-    baseURL: FEISHU_API_BASE_URL,
-    url: "/socialdatax/api/v1/feishu/comment/list",
-    method: "post",
-    headers: {
-      'authorization': `Bearer ${validApiKey}`,
-    },
-    data: {
-      task_id: task_id,
-      page: page,
-      page_size: page_size,
-    },
-  })
-    .then(function (response) {
-      if (disposed) return;
-      let res = response.data;
-      if (res.sta == 0) {
-        const { count, data } = res.data;
-        if (!type) { // 第一次请求
-          total = Math.ceil(count / page_size);
-          return createAndWriteData(data, '', task_id, targetTableId, taskStatus, activeFieldConfigs);
-        } else if (type == 'next') {
-          return createAndWriteData(data, type, task_id, targetTableId, taskStatus, activeFieldConfigs);
-        }
-      } else {
-        loading.value = false;
-        fail(res.msg);
-        // showErrorMsg(res.msg);
-      }
-    })
-    .catch(function (error) {
-      if (disposed) return;
-      loading.value = false;
-      console.log(error);
-      fail(error);
+  const requestedPage = page;
+  const readingNextPage = type === 'next';
+  if (readingNextPage) {
+    pendingCommentWrite.value = { readPage: requestedPage, task_id, targetTableId, taskStatus, activeFieldConfigs };
+  }
+  const pause = (error) => {
+    if (disposed) return;
+    loading.value = false;
+    fail(error, { persist: readingNextPage });
+  };
+  let result;
+  try {
+    const { data: res } = await request({
+      baseURL: FEISHU_API_BASE_URL,
+      url: "/socialdatax/api/v1/feishu/comment/list",
+      method: "post",
+      headers: { authorization: `Bearer ${validApiKey}` },
+      data: { task_id, page: requestedPage, page_size },
     });
+    if (disposed) return;
+    if (res.sta != 0) {
+      pause(res.msg);
+      return;
+    }
+    result = res.data;
+    if (!Array.isArray(result?.data)) throw new Error('评论列表返回格式异常');
+  } catch (error) {
+    pause(error);
+    return;
+  }
+  const { count, data } = result;
+  if (!type) total = Math.ceil(count / page_size);
+  return createAndWriteData(data, type, task_id, targetTableId, taskStatus, activeFieldConfigs);
 };
 
 // 同步校验后立即反馈，异步字段校验与HTTP提交共用现有忙碌状态。
 const commit = async () => {
-  if (disposed || !fieldSelectionReady.value || loading.value || apiKeySaving.value || noticeRequiresReopen.value) return;
+  if (disposed || busy.value || noticeRequiresReopen.value) return;
   if (!getValidApiKey()) {
     showErrorMsg("请输入 API Key");
     return;
@@ -765,9 +706,28 @@ const cancelCommentTask = async () => {
     ElMessage({ message: error?.response?.data?.msg || error.message || '停止任务失败', type: 'error', plain: true, duration: 5000 });
   }
 };
-const taskActionState = computed(() => cancelling.value && loading.value ? 'stopping' : loading.value && activeCommentTaskId.value ? 'running' : loading.value ? 'submitting' : 'idle');
+const taskActionState = computed(() => cancelling.value && loading.value ? 'stopping' : loading.value && activeCommentTaskId.value ? 'running' : loading.value ? 'submitting' : pendingCommentWrite.value ? 'recoverable' : 'idle');
+const resumeCommentWrite = async () => {
+  const task = pendingCommentWrite.value;
+  if (disposed || !task || loading.value || apiKeySaving.value || noticeRequiresReopen.value) return;
+  loading.value = true;
+  if (task.readPage) {
+    page = task.readPage;
+    begin('正在重新读取评论…', { stopping: task.taskStatus === 3 });
+    return getList(task.task_id, 'next', task.targetTableId, task.taskStatus, task.activeFieldConfigs);
+  }
+  begin('正在核对已写入的评论…', { stopping: task.taskStatus === 3 });
+  await createAndWriteData(task.list, 'next', task.task_id, task.targetTableId, task.taskStatus, task.activeFieldConfigs);
+};
+const endCommentWrite = () => {
+  if (loading.value || noticeRequiresReopen.value) return;
+  resetParams();
+  hide();
+  clearNotice();
+};
 const handleTaskAction = () => {
   if (taskActionState.value === 'running') return cancelCommentTask();
+  if (taskActionState.value === 'recoverable') return resumeCommentWrite();
   if (taskActionState.value === 'idle') return commit();
 };
 
@@ -950,7 +910,8 @@ const validateTableFields = async (tableId, activeFieldConfigs = getActiveFieldC
       <el-button link type="primary" @click="loadInitialConfig">重试</el-button>
     </p>
     <p v-if="taskNotice" class="sub-hint" role="status">{{ taskNotice }}</p>
-    <el-button class="commit-btn" :class="{ 'is-running': taskActionState === 'running' || taskActionState === 'stopping' }" :loading="initializing || taskActionState === 'submitting' || taskActionState === 'stopping'" :disabled="!fieldSelectionReady || taskActionState === 'submitting' || taskActionState === 'stopping' || apiKeySaving || noticeRequiresReopen" @click="handleTaskAction">{{ initializing ? '准备中…' : taskActionState === 'stopping' ? '正在停止…' : taskActionState === 'running' ? '停止任务' : loading ? '执行中…' : noticeRequiresReopen ? '请重新进入插件' : '立即执行' }}</el-button>
+    <el-button class="commit-btn" :class="{ 'is-running': taskActionState === 'running' || taskActionState === 'stopping' }" :loading="initializing || taskActionState === 'submitting' || taskActionState === 'stopping'" :disabled="!fieldSelectionReady || taskActionState === 'submitting' || taskActionState === 'stopping' || apiKeySaving || noticeRequiresReopen" @click="handleTaskAction">{{ initializing ? '准备中…' : taskActionState === 'stopping' ? '正在停止…' : taskActionState === 'running' ? '停止任务' : loading ? '执行中…' : noticeRequiresReopen ? '请重新进入插件' : pendingCommentWrite?.readPage ? '重试读取' : pendingCommentWrite ? '继续写入' : '立即执行' }}</el-button>
+    <el-button v-if="pendingCommentWrite && !loading && !noticeRequiresReopen" class="end-write-btn" @click="endCommentWrite">结束本次写入</el-button>
   </div>
   <TaskFeedback :visible="toastVisible" :text="toastText" :kind="toastType" />
 </template>
@@ -1017,6 +978,7 @@ const validateTableFields = async (tableId, activeFieldConfigs = getActiveFieldC
 }
 
 .commit-btn { margin-top: 8px; }
+.end-write-btn { width: 100%; margin: 8px 0 0; }
 
 .c-label {
   display: flex;
