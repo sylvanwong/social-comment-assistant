@@ -810,7 +810,7 @@ const validateTableFields = async (tableId, activeFieldConfigs = getActiveFieldC
     <div class="key-title">
       <div>
         API Key 设置
-        <a class="key-url" href="https://52choujiang.com/assistant" target="_blank">点击获取API密钥</a>
+        <a class="key-url" href="https://socialdatax.com?from=feishu:plugin" target="_blank">点击获取API密钥</a>
       </div>
       <img src="https://cdn.zhinizhushou.com/material/20250826/7cbcdd6c440e86fdf51c553973211e54.png"
         style="width: 16px; height: 16px" :style="{ cursor: busy ? 'not-allowed' : 'pointer', opacity: busy ? 0.45 : 1 }"
